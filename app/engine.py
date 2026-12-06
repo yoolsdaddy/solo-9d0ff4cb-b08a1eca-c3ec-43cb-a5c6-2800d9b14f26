@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -25,6 +26,7 @@ from .schemas import (
     STATE_FORWARDING,
     STATE_UNKNOWN,
     InventoryIn,
+    LinkIn,
     VlanIn,
 )
 
@@ -33,6 +35,33 @@ RULE_TEXT = (
     "② 未知链路全部按阻塞时，各接入交换机仍能到达本 VLAN 网关。"
     "两个条件在全部 VLAN 上同时成立才推荐拔除。"
 )
+
+
+@dataclass(frozen=True)
+class _Context:
+    """一次整批推演内复用的只读上下文。
+
+    状态矩阵、节点 id、名称映射只构建一次，避免按“候选 × VLAN”重复
+    扫描全部 states / nodes / links；大盘点时候选越多收益越明显。
+    """
+
+    inventory: InventoryIn
+    node_ids: list[str]
+    links: list[LinkIn]
+    state_map: dict[tuple[str, int], str]
+    name_map: dict[str, str]
+    link_name_map: dict[str, str]
+
+
+def _build_context(inv: InventoryIn) -> _Context:
+    return _Context(
+        inventory=inv,
+        node_ids=[n.id for n in inv.nodes],
+        links=list(inv.links),
+        state_map=_state_map(inv),
+        name_map=_name_map(inv),
+        link_name_map=_link_name_map(inv),
+    )
 
 
 def _state_map(inv: InventoryIn) -> dict[tuple[str, int], str]:
@@ -45,7 +74,7 @@ def _state_of(state_map: dict[tuple[str, int], str], link_id: str, vlan_id: int)
 
 
 def _edges_for_vlan(
-    inv: InventoryIn,
+    ctx: _Context,
     vlan_id: int,
     *,
     unknown_as_forward: bool,
@@ -57,9 +86,9 @@ def _edges_for_vlan(
     unknown_as_forward=False -> 仅已知转发（未知按阻塞）
     已知阻塞在两种推演中都不参与转发；被拔除候选的链路一律删除。
     """
-    state_map = _state_map(inv)
+    state_map = ctx.state_map
     edges: list[topo.Edge] = []
-    for link in inv.links:
+    for link in ctx.links:
         if removed_link_id is not None and link.id == removed_link_id:
             continue
         state = _state_of(state_map, link.id, vlan_id)
@@ -79,10 +108,10 @@ def _link_name_map(inv: InventoryIn) -> dict[str, str]:
 
 
 def _describe_cycle(
-    inv: InventoryIn, vlan: VlanIn, cycle: dict[str, object]
+    ctx: _Context, vlan: VlanIn, cycle: dict[str, object]
 ) -> str:
-    names = _name_map(inv)
-    link_names = _link_name_map(inv)
+    names = ctx.name_map
+    link_names = ctx.link_name_map
     node_path = " → ".join(str(names.get(str(n), str(n))) for n in cycle["nodes"])
     links = "、".join(
         f"{lid}({link_names.get(str(lid), str(lid))})" for lid in cycle["links"]
@@ -95,20 +124,26 @@ def _describe_cycle(
 
 
 def _evaluate_vlan(
-    inv: InventoryIn,
+    ctx: _Context,
     vlan: VlanIn,
     removed_link_id: Optional[str],
-    name_map: dict[str, str],
 ) -> dict:
-    state_map = _state_map(inv)
+    inv = ctx.inventory
+    state_map = ctx.state_map
+    name_map = ctx.name_map
+    node_ids = ctx.node_ids
 
     # ---- 推演一：未知全部转发，检查是否无环 ----
     f_edges = _edges_for_vlan(
-        inv, vlan.id, unknown_as_forward=True, removed_link_id=removed_link_id
+        ctx, vlan.id, unknown_as_forward=True, removed_link_id=removed_link_id
     )
-    f_cycles = topo.find_cycles([n.id for n in inv.nodes], f_edges)
-    f_cyclic_links = topo.cyclic_link_ids([n.id for n in inv.nodes], f_edges)
-    f_acyclic = not topo.has_cycle(f_edges)
+    # find_cycles 已求出非树边；非空 ⇔ 有环。无环时不必再做 Tarjan 求桥，
+    # 有环时环上链路即全部非桥边。这样每 VLAN 只扫一遍图。
+    f_cycles = topo.find_cycles(node_ids, f_edges)
+    f_acyclic = not f_cycles
+    f_cyclic_links = (
+        topo.cyclic_link_ids(node_ids, f_edges) if f_cycles else []
+    )
 
     forward_scenario = {
         "assumption": "所有 unknown 链路按 forwarding；已知 blocking 保持阻塞",
@@ -116,34 +151,38 @@ def _evaluate_vlan(
         "acyclic": f_acyclic,
         "cycles": f_cycles,
         "cyclic_link_ids": f_cyclic_links,
-        "cycle_descriptions": [_describe_cycle(inv, vlan, c) for c in f_cycles],
+        "cycle_descriptions": [_describe_cycle(ctx, vlan, c) for c in f_cycles],
     }
 
     # ---- 推演二：未知全部阻塞，检查接入到网关的可达性 ----
+    # 每个 VLAN 只做一次全图连通分量；接入是否可达网关按“所在分量是否
+    # 含网关”整体判定，不为每台接入交换机重复 BFS/重扫链路。
     b_edges = _edges_for_vlan(
-        inv, vlan.id, unknown_as_forward=False, removed_link_id=removed_link_id
+        ctx, vlan.id, unknown_as_forward=False, removed_link_id=removed_link_id
     )
-    components = topo.connected_components([n.id for n in inv.nodes], b_edges)
+    components = topo.connected_components(node_ids, b_edges)
+    reachable_component_ids = topo.gateway_components(components, vlan.gateway_nodes)
+    node_component = {
+        node: str(comp["component_id"])
+        for comp in components
+        for node in comp["nodes"]
+    }
     unreachable: list[dict] = []
     for acc_id in vlan.access_nodes:
-        if not topo.can_reach_any(acc_id, vlan.gateway_nodes, b_edges):
-            comp = next(
-                (c for c in components if acc_id in c["nodes"]),
-                {"nodes": [acc_id], "links": []},
-            )
+        comp_id = node_component.get(acc_id, acc_id)
+        if comp_id not in reachable_component_ids:
             unreachable.append(
                 {
                     "node_id": acc_id,
                     "node_name": name_map.get(acc_id, acc_id),
-                    "component_nodes": comp["nodes"],
-                    "component_links": comp["links"],
+                    "component_id": comp_id,
                 }
             )
     block_reachable = not unreachable
 
     unknown_links = sorted(
         link.id
-        for link in inv.links
+        for link in ctx.links
         if _state_of(state_map, link.id, vlan.id) == STATE_UNKNOWN
         and link.id != removed_link_id
     )
@@ -169,22 +208,45 @@ def _evaluate_vlan(
     }
 
 
-def _baseline(inv: InventoryIn) -> list[dict]:
-    """不拔任何候选时的现状压力视图，帮助定位“疑似成环”的来源。"""
+def _baseline(ctx: _Context) -> list[dict]:
+    """不拔任何候选时的现状压力视图，帮助定位“疑似成环”的来源。
+
+    连通性与候选推演使用同一套“按分量整体判定”的口径：每个 VLAN 只求
+    一次连通分量，接入交换机是否可达网关只看其分量是否含网关。
+    """
+    inv = ctx.inventory
     result = []
-    name_map = _name_map(inv)
+    name_map = ctx.name_map
+    node_ids = ctx.node_ids
     for vlan in inv.vlans:
-        f_edges = _edges_for_vlan(inv, vlan.id, unknown_as_forward=True)
-        cycles = topo.find_cycles([n.id for n in inv.nodes], f_edges)
-        b_edges = _edges_for_vlan(inv, vlan.id, unknown_as_forward=False)
+        f_edges = _edges_for_vlan(ctx, vlan.id, unknown_as_forward=True)
+        cycles = topo.find_cycles(node_ids, f_edges)
+        b_edges = _edges_for_vlan(ctx, vlan.id, unknown_as_forward=False)
+        components = topo.connected_components(node_ids, b_edges)
+        # 失联明细不逐台重复展开分量；各 VLAN 只需保留失联节点及其分量引用。
+        # 完整节点/链路清单在候选推演的 block_scenario 中按需给出；
+        # 现状视图这里再按“实际失联分量”给出一次，便于不拔线时核对现状。
+        reachable_components = topo.gateway_components(
+            components, vlan.gateway_nodes
+        )
+        node_component = {
+            node: str(comp["component_id"])
+            for comp in components
+            for node in comp["nodes"]
+        }
         unreachable = [
             {
                 "node_id": acc,
                 "node_name": name_map.get(acc, acc),
+                "component_id": node_component.get(acc, acc),
             }
             for acc in vlan.access_nodes
-            if not topo.can_reach_any(acc, vlan.gateway_nodes, b_edges)
+            if node_component.get(acc, acc) not in reachable_components
         ]
+        affected_ids = sorted({u["component_id"] for u in unreachable})
+        components_by_id = {
+            str(comp["component_id"]): comp for comp in components
+        }
         result.append(
             {
                 "vlan_id": vlan.id,
@@ -192,9 +254,11 @@ def _baseline(inv: InventoryIn) -> list[dict]:
                 "worst_forward_has_loop": bool(cycles),
                 "worst_forward_cycles": cycles,
                 "worst_forward_cyclic_links": topo.cyclic_link_ids(
-                    [n.id for n in inv.nodes], f_edges
-                ),
+                    node_ids, f_edges
+                ) if cycles else [],
                 "known_forward_unreachable_access": unreachable,
+                "affected_component_ids": affected_ids,
+                "affected_components": [components_by_id[cid] for cid in affected_ids],
             }
         )
     return result
@@ -208,8 +272,9 @@ def analyze_inventory(
     candidate_ids: Optional[list[str]] = None,
 ) -> dict:
     """对一个不可变盘点版本执行全部候选推演，返回整批建议（同一版本）。"""
-    name_map = _name_map(inv)
-    link_name_map = _link_name_map(inv)
+    ctx = _build_context(inv)
+    name_map = ctx.name_map
+    link_name_map = ctx.link_name_map
 
     candidates = inv.candidates
     if candidate_ids is not None:
@@ -226,7 +291,7 @@ def analyze_inventory(
 
     for cand in candidates:
         per_vlan = [
-            _evaluate_vlan(inv, vlan, cand.link_id, name_map) for vlan in inv.vlans
+            _evaluate_vlan(ctx, vlan, cand.link_id) for vlan in inv.vlans
         ]
 
         failed_checks: list[str] = []
@@ -264,6 +329,18 @@ def analyze_inventory(
                 bs = check["block_scenario"]
                 unreachable = bs["unreachable_access"]
                 vlan_obj = vlan_by_id[vid]
+                # 失联明细不再为每台交换机内联分量：unreachable_access 只登记
+                # node_id/component_id，完整节点与链路清单在 components 中按
+                # component_id 一次给出，可直接从响应解析。
+                affected_ids = sorted(
+                    {u["component_id"] for u in unreachable}
+                )
+                components_by_id = {
+                    str(comp["component_id"]): comp for comp in bs["components"]
+                }
+                affected_components = [
+                    components_by_id[cid] for cid in affected_ids
+                ]
                 disconnect_risks.append(
                     {
                         "vlan_id": vid,
@@ -278,9 +355,15 @@ def analyze_inventory(
                             for gid in vlan_obj.gateway_nodes
                         ],
                         "components": bs["components"],
+                        "affected_component_ids": affected_ids,
+                        "affected_components": affected_components,
                         "description": (
                             f"{vlabel} 在“未知全阻塞”推演下，"
-                            + "、".join(u["node_name"] for u in unreachable)
+                            + "、".join(
+                                u["node_name"] for u in unreachable[:10]
+                            )
+                            + (f" 等 {len(unreachable)} 台接入交换机"
+                               if len(unreachable) > 10 else "")
                             + " 无法到达网关；请检查上述连通分量之间缺失/被阻塞的链路。"
                         ),
                     }
@@ -340,6 +423,6 @@ def analyze_inventory(
         "candidate_count": len(candidates),
         "recommended_candidate_ids": recommended_ids,
         "recommendations": recommendations,
-        "baseline": _baseline(inv),
+        "baseline": _baseline(ctx),
         "warnings": warnings,
     }

@@ -170,3 +170,69 @@ def test_store_concurrent_reports_keep_versions_consistent():
     for m in metas:
         snap = store.get(m["version"])
         assert len(snap.snapshot_hash) == 64
+
+
+def _large_inventory(n: int = 300) -> dict:
+    nodes = [{"id": "CORE1"}, {"id": "AGG1"}, {"id": "AGG2"}]
+    nodes += [{"id": f"ACC{i}"} for i in range(n)]
+    links = [
+        {"id": "L-AGG1-AGG2", "a": "AGG1", "b": "AGG2"},
+        {"id": "L-AGG2-CORE", "a": "AGG2", "b": "CORE1"},
+    ]
+    links += [{"id": f"L-ACC{i}", "a": f"ACC{i}", "b": "AGG1"} for i in range(n)]
+    return {
+        "inventory_id": "BIG-API",
+        "nodes": nodes,
+        "links": links,
+        "candidates": [
+            {"id": "C-AGG2-CORE", "link_id": "L-AGG2-CORE"},
+            {"id": "C-ACC0", "link_id": "L-ACC0"},
+        ],
+        "vlans": [{
+            "id": 10,
+            "access_nodes": [f"ACC{i}" for i in range(n)],
+            "gateway_nodes": ["CORE1"],
+        }],
+        "states": [{"link_id": l["id"], "vlan_id": 10, "state": "forwarding"}
+                   for l in links],
+    }
+
+
+def test_large_disconnect_analyze_returns_resolvable_components(client):
+    n = 300
+    r = client.post("/api/inventories", json=_large_inventory(n))
+    assert r.status_code == 201, r.text
+    r = client.post("/api/analyze", json={})
+    assert r.status_code == 200, r.text
+    analysis = r.json()
+    rec = next(x for x in analysis["recommendations"]
+               if x["candidate_id"] == "C-AGG2-CORE")
+    assert rec["recommended"] is False
+    risk = rec["disconnect_risks"][0]
+    assert len(risk["unreachable_access"]) == n
+    # 每台失联交换机 -> 分量 id -> 该分量完整节点与链路
+    by_id = {c["component_id"]: c for c in risk["components"]}
+    assert risk["affected_component_ids"] == ["ACC0"]
+    for u in risk["unreachable_access"]:
+        comp = by_id[u["component_id"]]
+        assert len(comp["nodes"]) == n + 2
+        assert len(comp["links"]) == n + 1
+    # 组织随实际节点/链路/失联记录线性增长（旧实现此处约 4 MB+）
+    body = json.dumps(analysis, ensure_ascii=False)
+    assert len(body.encode("utf-8")) < 1_000_000
+
+
+def test_recommendations_get_honours_version_and_candidates(client):
+    client.post("/api/inventories", json=SAMPLE)
+    client.post("/api/state-reports", json=REPORT)
+    # v1 与 v2 分别按所选版本复核
+    r = client.get("/api/recommendations", params={"version": 1})
+    assert r.json()["recommended_candidate_ids"] == [C3]
+    r = client.get("/api/recommendations", params={"version": 2})
+    assert r.json()["recommended_candidate_ids"] == [C2, C3]
+    # 候选过滤与不存在候选的报错
+    r = client.get("/api/recommendations",
+                   params={"version": 2, "candidate_ids": f"{C2},{C3}"})
+    assert [x["candidate_id"] for x in r.json()["recommendations"]] == [C2, C3]
+    r = client.get("/api/recommendations", params={"candidate_ids": "NOPE"})
+    assert r.status_code == 422

@@ -36,7 +36,11 @@ def adjacency(edges: Iterable[Edge]) -> dict[str, list[tuple[str, str]]]:
 def connected_components(
     nodes: Iterable[str], edges: Iterable[Edge]
 ) -> list[dict[str, object]]:
-    """求连通分量，返回 [{nodes:[...], links:[...]}]，按最小节点 id 排序。"""
+    """求连通分量，返回 [{component_id, nodes:[...], links:[...]}]，按最小节点 id 排序。
+
+    ``component_id`` 取分量的最小节点 id（分量互不相交，因此全局唯一），
+    失联明细只需引用它，无需为每台失联交换机重复展开整份节点/链路清单。
+    """
     adj = adjacency(edges)
     seen: set[str] = set()
     components: list[dict[str, object]] = []
@@ -55,9 +59,11 @@ def connected_components(
                 if nxt not in seen:
                     seen.add(nxt)
                     stack.append(nxt)
+        sorted_nodes = sorted(comp_nodes)
         components.append(
             {
-                "nodes": sorted(comp_nodes),
+                "component_id": sorted_nodes[0],
+                "nodes": sorted_nodes,
                 "links": sorted(comp_links),
             }
         )
@@ -77,6 +83,23 @@ def reachable_from(start: str, edges: Iterable[Edge]) -> set[str]:
                 seen.add(nxt)
                 stack.append(nxt)
     return seen
+
+
+def gateway_components(
+    components: Iterable[dict[str, object]], gateway_ids: Iterable[str]
+) -> set[str]:
+    """返回“能到达任一网关”的分量 id 集合。
+
+    一个分量只要包含任一网关节点，分量内的所有节点都能沿分量内的链路
+    到达该网关。因此这里用“按分量整体判定”替代逐台接入交换机做 BFS：
+    接入交换机的可达性只需查其所在分量 id 是否在该集合中，无需重扫链路。
+    """
+    gateways = set(gateway_ids)
+    return {
+        str(comp["component_id"])
+        for comp in components
+        if gateways.intersection(comp["nodes"])
+    }
 
 
 def can_reach_any(start: str, targets: Iterable[str], edges: Iterable[Edge]) -> bool:

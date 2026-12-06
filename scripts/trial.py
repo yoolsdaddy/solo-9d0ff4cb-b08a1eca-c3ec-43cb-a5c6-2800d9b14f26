@@ -83,7 +83,88 @@ def print_batch(title: str, analysis: dict) -> None:
                 print(f"        · {desc}")
         for risk in rec["disconnect_risks"]:
             acc = "、".join(u["node_name"] for u in risk["unreachable_access"])
-            print(f"      可能失联 @VLAN{risk['vlan_id']}: {acc}")
+            comp = "、".join(risk.get("affected_component_ids", []))
+            print(f"      可能失联 @VLAN{risk['vlan_id']}: {acc}"
+                  f"（所在分量 {comp}）")
+
+
+def build_large_disconnect_inventory(n: int = 400) -> dict:
+    """构造“拔掉汇聚上联后 n 台接入交换机同时失联”的大盘点。
+
+    拓扑：CORE1—AGG2—AGG1，n 台接入交换机全部挂在 AGG1 上；
+    候选拔除 AGG2-CORE（汇聚上联）会让全部接入交换机落入同一个失联分量。
+    """
+    nodes = [{"id": "CORE1", "role": "core"},
+             {"id": "AGG1", "role": "aggregation"},
+             {"id": "AGG2", "role": "aggregation"}]
+    nodes += [{"id": f"ACC{i}", "role": "access"} for i in range(n)]
+    links = [
+        {"id": "L-AGG1-AGG2", "a": "AGG1", "b": "AGG2"},
+        {"id": "L-AGG2-CORE", "a": "AGG2", "b": "CORE1"},
+    ]
+    links += [{"id": f"L-ACC{i}", "a": f"ACC{i}", "b": "AGG1"} for i in range(n)]
+    states = [{"link_id": lk["id"], "vlan_id": 10, "state": "forwarding"}
+              for lk in links]
+    return {
+        "inventory_id": "INV-LARGE-DISCONNECT",
+        "title": f"大批接入同时失联推演（{n} 台接入交换机）",
+        "nodes": nodes,
+        "links": links,
+        "candidates": [
+            {"id": "C-AGG2-CORE", "link_id": "L-AGG2-CORE",
+             "label": "AGG2-CORE 汇聚上联"},
+            {"id": "C-ACC0", "link_id": "L-ACC0", "label": "ACC0 单上行"},
+        ],
+        "vlans": [{
+            "id": 10, "name": "OFFICE",
+            "access_nodes": [f"ACC{i}" for i in range(n)],
+            "gateway_nodes": ["CORE1"],
+        }],
+        "states": states,
+    }
+
+
+def check_large_disconnect(base: str, n: int = 400) -> None:
+    """大批交换机同时失联：核对结论、内存友好的明细组织与响应体积。"""
+    inv = build_large_disconnect_inventory(n)
+    status, submitted = call("POST", "/api/inventories", base, inv, timeout=60)
+    check(f"大批盘点（{n} 台接入）提交 201", status == 201, f"status={status}")
+    if status != 201:
+        return
+    status, analysis = call("POST", "/api/analyze", base, {}, timeout=60)
+    check("大批盘点推演 200", status == 200, f"status={status}")
+    if status != 200:
+        return
+    rec = next(r for r in analysis["recommendations"]
+               if r["candidate_id"] == "C-AGG2-CORE")
+    check("拔汇聚上联不推荐", rec["recommended"] is False)
+    risk = rec["disconnect_risks"][0]
+    unreachable = risk["unreachable_access"]
+    check(f"失联明细覆盖全部 {n} 台接入", len(unreachable) == n,
+          f"{len(unreachable)} 台")
+    check("全部失联交换机只归属一个分量",
+          risk["affected_component_ids"] == ["ACC0"],
+          str(risk["affected_component_ids"]))
+    comp = risk["affected_components"][0]
+    check("分量节点/链路完整（n+2 节点 / n+1 链路）",
+          len(comp["nodes"]) == n + 2 and len(comp["links"]) == n + 1,
+          f"{len(comp['nodes'])} 节点 / {len(comp['links'])} 链路")
+    # 每台失联交换机都能按 component_id 从本次响应查到分量全部节点和链路
+    by_id = {c["component_id"]: c for c in risk["components"]}
+    resolvable = all(
+        u["component_id"] in by_id
+        and by_id[u["component_id"]]["nodes"] == comp["nodes"]
+        and by_id[u["component_id"]]["links"] == comp["links"]
+        for u in unreachable
+    )
+    check("每台失联交换机均可从响应查到所在分量全部节点和链路", resolvable)
+    body_bytes = len(json.dumps(analysis, ensure_ascii=False).encode("utf-8"))
+    # 线性组织：n=400 时实测约 0.14 MB；旧的逐台展开会到 ~10 MB 量级
+    check("响应体积不随重复展开增长（< 1 MB）", body_bytes < 1_000_000,
+          f"{body_bytes/1e6:.2f} MB")
+    per_switch = len(risk["unreachable_access"][0])
+    check("失联条目不含内联分量（仅 node/component 引用）", per_switch <= 4,
+          f"字段数={per_switch}")
 
 
 def main(base: str) -> int:
@@ -211,6 +292,9 @@ def main(base: str) -> int:
                                          "state": "blocking"}]})
     check("过期 base_version 补报返回 409", status == 409,
           conflict.get("detail", "") if isinstance(conflict, dict) else "")
+
+    # 8. 大批接入交换机同时失联（汇聚上联被拔除）的盘点
+    check_large_disconnect(base, n=400)
 
     return _summary(0 if all(ok for _, ok, _ in checks) else 1,
                     extra={"v1_recommended": EXP_V1, "v2_recommended": EXP_V2,
