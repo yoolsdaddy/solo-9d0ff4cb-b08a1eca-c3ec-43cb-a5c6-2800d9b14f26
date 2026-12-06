@@ -1,0 +1,56 @@
+{
+  "inventory_id": "INV-SAMPLE-LOOP-001",
+  "title": "办公园区接入交换机疑似成环盘点（样例）",
+  "note": "1F/2F 配线间反馈接入侧疑似成环，需离线核对先拔哪根跳线。状态含未知项，用于双极端推演。",
+  "nodes": [
+    {"id": "CORE1", "name": "核心交换机 CORE1（VLAN 网关）", "location": "主机房 A 柜", "role": "core"},
+    {"id": "AGG1", "name": "汇聚交换机 AGG1", "location": "1F 弱电间", "role": "aggregation"},
+    {"id": "AGG2", "name": "汇聚交换机 AGG2", "location": "2F 弱电间", "role": "aggregation"},
+    {"id": "ACC1", "name": "接入交换机 ACC1（1F 办公区，双上行）", "location": "1F 配线间 P01", "role": "access"},
+    {"id": "ACC2", "name": "接入交换机 ACC2（2F 办公区）", "location": "2F 配线间 P02", "role": "access"},
+    {"id": "ACC3", "name": "接入交换机 ACC3（监控点位）", "location": "3F 弱电箱", "role": "access"}
+  ],
+  "links": [
+    {"id": "L1", "name": "ACC1-AGG1 主用上行跳线", "a": "ACC1", "b": "AGG1", "location": "1F 配线架 P01-12", "media": "copper"},
+    {"id": "L2", "name": "ACC1-AGG2 备用上行跳线", "a": "ACC1", "b": "AGG2", "location": "1F 配线架 P01-13", "media": "copper"},
+    {"id": "L3", "name": "ACC2-AGG1 上行跳线", "a": "ACC2", "b": "AGG1", "location": "2F 配线架 P02-01", "media": "fiber"},
+    {"id": "L4", "name": "ACC3-AGG2 上行跳线", "a": "ACC3", "b": "AGG2", "location": "3F 弱电箱-02", "media": "fiber"},
+    {"id": "L5", "name": "AGG1-CORE1 上联光纤", "a": "AGG1", "b": "CORE1", "location": "主机房 A 柜 U20-01", "media": "fiber"},
+    {"id": "L6", "name": "AGG2-CORE1 上联光纤", "a": "AGG2", "b": "CORE1", "location": "主机房 A 柜 U20-02", "media": "fiber"},
+    {"id": "L7", "name": "AGG1-AGG2 互联跳线（疑似环）", "a": "AGG1", "b": "AGG2", "location": "2F 配线架 P02-05", "media": "fiber"}
+  ],
+  "candidates": [
+    {"id": "C-P01-12", "link_id": "L1", "label": "P01 配线架 12 口跳线：ACC1 主用上行", "location": "1F 配线间 P01", "port_a": "ACC1 GE1/0/1", "port_b": "P01-12"},
+    {"id": "C-P01-13", "link_id": "L2", "label": "P01 配线架 13 口跳线：ACC1 备用上行", "location": "1F 配线间 P01", "port_a": "ACC1 GE1/0/2", "port_b": "P01-13"},
+    {"id": "C-P02-05", "link_id": "L7", "label": "P02 配线架 05 口跳线：AGG1-AGG2 互联", "location": "2F 配线间 P02", "port_a": "AGG1 GE2/0/5", "port_b": "P02-05"},
+    {"id": "C-CORE-U20-01", "link_id": "L5", "label": "核心柜 U20-01 端口跳线：AGG1 上联", "location": "主机房 A 柜 U20", "port_a": "AGG1 GE1/0/24", "port_b": "CORE1 GE1/0/1"}
+  ],
+  "vlans": [
+    {"id": 10, "name": "OFFICE 办公", "access_nodes": ["ACC1", "ACC2"], "gateway_nodes": ["CORE1"]},
+    {"id": 20, "name": "CAMERA 监控", "access_nodes": ["ACC3"], "gateway_nodes": ["CORE1"]},
+    {"id": 30, "name": "GUEST 访客", "access_nodes": ["ACC2"], "gateway_nodes": ["CORE1"]}
+  ],
+  "states": [
+    {"link_id": "L1", "vlan_id": 10, "state": "forwarding"},
+    {"link_id": "L1", "vlan_id": 20, "state": "blocking"},
+    {"link_id": "L1", "vlan_id": 30, "state": "blocking"},
+    {"link_id": "L2", "vlan_id": 10, "state": "blocking"},
+    {"link_id": "L2", "vlan_id": 20, "state": "blocking"},
+    {"link_id": "L2", "vlan_id": 30, "state": "blocking"},
+    {"link_id": "L3", "vlan_id": 10, "state": "forwarding"},
+    {"link_id": "L3", "vlan_id": 20, "state": "blocking"},
+    {"link_id": "L3", "vlan_id": 30, "state": "forwarding"},
+    {"link_id": "L4", "vlan_id": 10, "state": "blocking"},
+    {"link_id": "L4", "vlan_id": 20, "state": "forwarding"},
+    {"link_id": "L4", "vlan_id": 30, "state": "blocking"},
+    {"link_id": "L5", "vlan_id": 10, "state": "forwarding"},
+    {"link_id": "L5", "vlan_id": 20, "state": "unknown"},
+    {"link_id": "L5", "vlan_id": 30, "state": "forwarding"},
+    {"link_id": "L6", "vlan_id": 10, "state": "unknown"},
+    {"link_id": "L6", "vlan_id": 20, "state": "forwarding"},
+    {"link_id": "L6", "vlan_id": 30, "state": "blocking"},
+    {"link_id": "L7", "vlan_id": 10, "state": "unknown"},
+    {"link_id": "L7", "vlan_id": 20, "state": "unknown"},
+    {"link_id": "L7", "vlan_id": 30, "state": "unknown"}
+  ]
+}

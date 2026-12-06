@@ -1,0 +1,11 @@
+{
+  "report_id": "RPT-20261206-001",
+  "note": "现场补报：P02-05（L7，AGG1-AGG2 互联）经 STP/端口状态核对在 VLAN10/20/30 均为阻塞；L6（AGG2-CORE1）在 VLAN10 确认为转发；L5（AGG1-CORE1）在 VLAN20 确认为转发。",
+  "updates": [
+    {"link_id": "L7", "vlan_id": 10, "state": "blocking"},
+    {"link_id": "L7", "vlan_id": 20, "state": "blocking"},
+    {"link_id": "L7", "vlan_id": 30, "state": "blocking"},
+    {"link_id": "L6", "vlan_id": 10, "state": "forwarding"},
+    {"link_id": "L5", "vlan_id": 20, "state": "forwarding"}
+  ]
+}

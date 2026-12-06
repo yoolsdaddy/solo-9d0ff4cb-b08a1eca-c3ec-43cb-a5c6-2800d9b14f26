@@ -1,0 +1,12 @@
+services:
+  loop-check-api:
+    build: .
+    image: switch-loop-check:1.0.0
+    container_name: switch-loop-check-api
+    ports:
+      - "8000:8000"
+    environment:
+      - TZ=Asia/Shanghai
+    restart: unless-stopped
+    # 数据为进程内版本快照，离线核对无需持久化卷；
+    # 如需保留每次盘点，可在此挂载 ./data:/app/data 并扩展存储。

@@ -1,0 +1,15 @@
+.git/
+.gitignore
+.dockerignore
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+*.log
+trial-result.json
+tests/
+scripts/
+README.md
+requirements-dev.txt
